@@ -1,0 +1,85 @@
+name: wasm-tools host check (PR 19550)
+
+on:
+  push:
+    branches: [wasm-tools-host-check]
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: "Linux x64", os: ubuntu-24.04, wabt: linux-x64, wasm: x86_64-linux }
+          - { label: "Linux arm64", os: ubuntu-24.04-arm, wabt: linux-arm64, wasm: aarch64-linux }
+          - { label: "Windows x64", os: windows-latest, wabt: windows-x64, wasm: x86_64-windows }
+          - { label: "macOS arm64", os: macos-latest, wabt: macos-arm64, wasm: aarch64-macos }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HOST_CHECK_ROOT: ${{ github.workspace }}/../rea-host-check
+      WABT_VERSION: "1.0.42"
+      WASM_TOOLS_VERSION: "1.264.0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: npm install --global "$(node -p 'require("./package.json").packageManager')"
+      - run: npm ci
+      - name: Restore the published Windows native controls (native/windows/README.md)
+        if: runner.os == 'Windows'
+        run: |
+          set -eu
+          version=$(node -p "require('./package.json').version")
+          package="rea-agents@$version"
+          stage=$(mktemp -d)
+          expected=$(npm view "$package" dist.integrity)
+          npm pack "$package" --ignore-scripts --pack-destination "$stage"
+          archive="$stage/rea-agents-$version.tgz"
+          actual=$(node -e "const { createHash } = require('node:crypto'); console.log('sha512-' + createHash('sha512').update(require('node:fs').readFileSync(process.argv[1])).digest('base64'))" "$archive")
+          test "$actual" = "$expected"
+          tar -xzf "$archive" -C "$stage" package/native/windows/build/manifest.json package/native/windows/build/rea-windows-x64.node
+          mkdir -p native/windows/build
+          cp "$stage/package/native/windows/build/manifest.json" "$stage/package/native/windows/build/rea-windows-x64.node" native/windows/build/
+          npm run verify:windows-native:artifact
+      - run: npm run build
+      - name: Install only WABT ${{ env.WABT_VERSION }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/wabt"
+          gh release download "$WABT_VERSION" --repo WebAssembly/wabt --pattern "wabt-$WABT_VERSION-${{ matrix.wabt }}.tar.gz" --dir "$RUNNER_TEMP"
+          (cd "$RUNNER_TEMP" && tar -xzf "wabt-$WABT_VERSION-${{ matrix.wabt }}.tar.gz" -C wabt)
+          echo "WABT_DIRECTORY=$(cd "$RUNNER_TEMP/wabt/wabt-$WABT_VERSION/bin" && pwd -W 2>/dev/null || pwd)" >> "$GITHUB_ENV"
+      - name: Before migration (WABT only, saved REA_WABT_BIN_DIRECTORY)
+        run: node host-check/wasm-migration.mjs before
+      - name: Install wasm-tools with the step REA names for this host
+        run: |
+          set -eu
+          case "${{ runner.os }}" in
+            macOS) brew install wasm-tools ;;
+            Linux)
+              gh release download "v$WASM_TOOLS_VERSION" --repo bytecodealliance/wasm-tools --pattern "wasm-tools-$WASM_TOOLS_VERSION-${{ matrix.wasm }}.tar.gz" --dir "$RUNNER_TEMP"
+              (cd "$RUNNER_TEMP" && tar -xzf "wasm-tools-$WASM_TOOLS_VERSION-${{ matrix.wasm }}.tar.gz")
+              sudo cp "$RUNNER_TEMP/wasm-tools-$WASM_TOOLS_VERSION-${{ matrix.wasm }}/wasm-tools" /usr/local/bin/ ;;
+            Windows)
+              gh release download "v$WASM_TOOLS_VERSION" --repo bytecodealliance/wasm-tools --pattern "wasm-tools-$WASM_TOOLS_VERSION-${{ matrix.wasm }}.zip" --dir "$RUNNER_TEMP"
+              (cd "$RUNNER_TEMP" && 7z x -y -owasm-tools "wasm-tools-$WASM_TOOLS_VERSION-${{ matrix.wasm }}.zip" > /dev/null)
+              exe=$(cd "$RUNNER_TEMP/wasm-tools/wasm-tools-$WASM_TOOLS_VERSION-${{ matrix.wasm }}" && pwd -W)/wasm-tools.exe
+              echo "WASM_TOOLS_EXE=${exe//\//\\}" >> "$GITHUB_ENV" ;;
+          esac
+      - name: After migration
+        run: node host-check/wasm-migration.mjs after ${WASM_TOOLS_EXE:-}
+      - name: Real wasm-tools artifact verifier (cleanup path)
+        continue-on-error: ${{ runner.os == 'Windows' }}
+        run: REA_WASM_TOOLS_PATH="${WASM_TOOLS_EXE:-$(command -v wasm-tools)}" npm run verify:wasm:artifact -- --require-tools
+      - name: Real wasm-tools interface comparison verifier
+        run: REA_WASM_TOOLS_PATH="${WASM_TOOLS_EXE:-$(command -v wasm-tools)}" npm run verify:wasm-interface-comparison
